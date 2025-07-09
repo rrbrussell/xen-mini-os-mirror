@@ -26,6 +26,7 @@
 #include <sched.h>
 #include <events.h>
 #include <wait.h>
+#include <kexec.h>
 #include <netfront.h>
 #include <blkfront.h>
 #include <fbfront.h>
@@ -221,6 +222,7 @@ int alloc_fd(unsigned int type)
 	if (files[i].type == FTYPE_NONE) {
 	    files[i].type = type;
             files[i].offset = 0;
+            files[i].cloexec = false;
 	    pthread_mutex_unlock(&fd_lock);
 	    return i;
 	}
@@ -230,6 +232,39 @@ int alloc_fd(unsigned int type)
     do_exit();
 }
 EXPORT_SYMBOL(alloc_fd);
+
+#ifdef CONFIG_KEXEC
+static int kexec_close_files(bool undo)
+{
+    unsigned int i;
+    static int closed = 0;
+
+    if ( undo )
+    {
+        if ( closed )
+            printk("Can't undo closing files!\n");
+        closed = 0;
+
+        return 0;
+    }
+
+    pthread_mutex_lock(&fd_lock);
+
+    for ( i = 0; i < NOFILE; i++ )
+    {
+        if ( files[i].type != FTYPE_NONE && files[i].cloexec )
+        {
+            close(i);
+            closed++;
+        }
+    }
+
+    pthread_mutex_unlock(&fd_lock);
+
+    return 0;
+}
+kexec_call(kexec_close_files);
+#endif
 
 void close_all_files(void)
 {
@@ -374,6 +409,7 @@ int open(const char *pathname, int flags, ...)
     struct mount_point *mnt;
     mode_t mode = 0;
     va_list ap;
+    int fd;
 
     if ( flags & O_CREAT )
     {
@@ -390,7 +426,13 @@ int open(const char *pathname, int flags, ...)
         mlen = strlen(mnt->path);
         if ( !strncmp(pathname, mnt->path, mlen) &&
              (pathname[mlen] == '/' || pathname[mlen] == 0) )
-            return mnt->open(mnt, pathname + mlen, flags, mode);
+        {
+            fd = mnt->open(mnt, pathname + mlen, flags, mode);
+            if ( fd >= 0 && (flags & O_CLOEXEC) )
+                files[fd].cloexec = true;
+
+            return fd;
+        }
     }
 
     errno = EIO;
