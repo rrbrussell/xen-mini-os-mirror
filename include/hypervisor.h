@@ -33,6 +33,9 @@ extern start_info_t *start_info_ptr;
 
 #define start_info (*start_info_ptr)
 #else
+#include <xen/arch-x86/hvm/start_info.h>
+
+extern struct hvm_start_info *hvm_start_info_ptr;
 int hvm_get_parameter(int idx, uint64_t *value);
 int hvm_set_parameter(int idx, uint64_t value);
 #endif

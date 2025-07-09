@@ -69,6 +69,11 @@ static inline void sse_init(void) {
 start_info_t *start_info_ptr;
 EXPORT_SYMBOL(start_info_ptr);
 
+static void set_info_ptr(start_info_t *ptr)
+{
+    start_info_ptr = ptr;
+}
+
 #define hpc_init()
 
 shared_info_t *map_shared_info(void)
@@ -123,6 +128,17 @@ static void print_start_of_day(void *p)
     printk("       stack: %p-%p\n", stack, stack + sizeof(stack));
 }
 #else
+
+/*
+ * This pointer holds a reference to the hvm_start_info struct.
+ */
+struct hvm_start_info *hvm_start_info_ptr;
+
+static void set_info_ptr(struct hvm_start_info *ptr)
+{
+    hvm_start_info_ptr = ptr;
+}
+
 static void hpc_init(void)
 {
     uint32_t eax, ebx, ecx, edx, base;
@@ -176,9 +192,7 @@ arch_init(void *par)
 {
 	static char hello[] = "Bootstrapping...\n";
 
-#ifdef CONFIG_PARAVIRT
-	start_info_ptr = par;
-#endif
+	set_info_ptr(par);
 
 	hpc_init();
 	(void)HYPERVISOR_console_io(CONSOLEIO_write, strlen(hello), hello);
