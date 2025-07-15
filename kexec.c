@@ -253,3 +253,118 @@ int kexec_add_action(int action, void *dest, void *src, unsigned int len)
 
 unsigned long kexec_mod_start;
 struct kexec_module *mod_ptr;
+struct kexec_module_rec *mod_recs;
+char *mod_rec_start;
+char *mod_rec_end;
+
+unsigned long kexec_alloc_mod_pages(unsigned int recid, unsigned int n)
+{
+    unsigned int first = 0, i;
+
+    for ( i = 0; i < mod_ptr->n_pages; i++ )
+    {
+        if ( i - first == n - 1 )
+        {
+            for ( i = 0; i < n; i++ )
+                mod_ptr->pg2rec[first + i] = recid;
+
+            return kexec_mod_start + PFN_PHYS(first);
+        }
+
+        if ( mod_ptr->pg2rec[i] != KEXECMOD_PG_FREE )
+            first = i + 1;
+    }
+
+    printk("Kexec module out of memory\n");
+    BUG();
+}
+
+void kexec_free_mod_pages(unsigned int recid, unsigned long addr,
+                          unsigned int n)
+{
+    unsigned int s = PHYS_PFN(addr - kexec_mod_start);
+    unsigned int i;
+
+    BUG_ON(addr < kexec_mod_start ||
+           addr + PFN_PHYS(n) > (unsigned long)mod_ptr);
+
+    for ( i = 0; i < n; i++ )
+    {
+        BUG_ON(mod_ptr->pg2rec[s + i] != recid);
+        mod_ptr->pg2rec[s + i] = KEXECMOD_PG_FREE;
+    }
+}
+
+int kexec_find_mod_record(unsigned int start_idx, unsigned int type,
+                          unsigned int *size)
+{
+    unsigned int i;
+
+    for ( i = start_idx; i < mod_ptr->n_records; i++ )
+    {
+        if ( mod_recs[i].type == type )
+        {
+            *size = mod_recs[i].size;
+            return i;
+        }
+    }
+
+    return -ENOENT;
+}
+
+int kexec_add_mod_record(unsigned int type, void *addr, unsigned int size)
+{
+    unsigned int i;
+
+    if ( mod_rec_end + size > (char *)mod_ptr + PAGE_SIZE )
+    {
+        /* TODO: support compressing record space. */
+        printk("Kexec module record space exhausted\n");
+        BUG();
+    }
+
+    for ( i = 0; i < mod_ptr->n_records; i++ )
+    {
+        if ( mod_recs[i].type == KEXECMOD_REC_NONE )
+        {
+            mod_recs[i].offset = mod_rec_end - (char *)mod_ptr;
+            mod_recs[i].type = type;
+            mod_recs[i].size = size;
+            memcpy(mod_rec_end, addr, size);
+            mod_rec_end = mod_rec_end + size;
+
+            return i;
+        }
+    }
+
+    /* TODO: support extending the mod_recs[] table. */
+    printk("Kexec module record table exhausted\n");
+    BUG();
+}
+
+int kexec_upd_mod_record(unsigned int idx, unsigned int type,
+                         void *addr, unsigned int size)
+{
+    if ( idx >= mod_ptr->n_records )
+        return -ENOENT;
+
+    if ( mod_recs[idx].type != type || mod_recs[idx].size != size )
+        return -EINVAL;
+
+    memcpy((char *)mod_ptr + mod_recs[idx].offset, addr, size);
+
+    return 0;
+}
+
+int kexec_read_mod_record(unsigned int idx, void *addr, unsigned int size)
+{
+    if ( idx >= mod_ptr->n_records )
+        return -ENOENT;
+
+    if ( mod_recs[idx].size != size )
+        return -EINVAL;
+
+    memcpy(addr, (char *)mod_ptr + mod_recs[idx].offset, size);
+
+    return 0;
+}

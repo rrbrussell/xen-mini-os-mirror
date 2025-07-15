@@ -240,6 +240,9 @@ static void get_mod_addr(unsigned long from, unsigned long to)
 #define min(a, b) ((a) < (b) ? (a) : (b))
 void kexec_module(unsigned long start_pfn, unsigned long max_pfn)
 {
+    unsigned int i;
+    char *rec_end;
+
     /* Reuse already existing kexec module. */
     mod_ptr = kexec_check_module();
     if ( !mod_ptr && CONFIG_KEXEC_MODULE_PAGES )
@@ -257,10 +260,23 @@ void kexec_module(unsigned long start_pfn, unsigned long max_pfn)
                sizeof(mod_ptr->eye_catcher));
         mod_ptr->n_pages = CONFIG_KEXEC_MODULE_PAGES - 1;
         memset(mod_ptr->pg2rec, KEXECMOD_PG_FREE, mod_ptr->n_pages);
+        mod_ptr->n_records = 16;
         mod_ptr->recs_off = sizeof(struct kexec_module) +
                             mod_ptr->n_pages + (mod_ptr->n_pages & 1);
 
         set_reserved_range(kexec_mod_start, (unsigned long)mod_ptr + PAGE_SIZE);
+    }
+
+    mod_recs = (void *)((unsigned long)mod_ptr + mod_ptr->recs_off);
+    mod_rec_start = (char *)(mod_recs + mod_ptr->n_records);
+    mod_rec_end = mod_rec_start;
+    for ( i = 0; i < mod_ptr->n_records; i++ )
+    {
+        if ( mod_recs[i].type == KEXECMOD_REC_NONE )
+            continue;
+        rec_end = (char *)mod_ptr + mod_recs[i].offset + mod_recs[i].size;
+        if ( mod_rec_end < rec_end )
+            mod_rec_end = rec_end;
     }
 }
 

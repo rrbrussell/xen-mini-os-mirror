@@ -67,6 +67,9 @@ struct kexec_module_rec {
 
 extern unsigned long kexec_mod_start;
 extern struct kexec_module *mod_ptr;
+extern struct kexec_module_rec *mod_recs;
+extern char *mod_rec_start;
+extern char *mod_rec_end;
 
 /* One element of kexec actions (last element must have action KEXEC_CALL): */
 struct kexec_action {
@@ -79,6 +82,17 @@ struct kexec_action {
     void *dest;
     void *src;
 };
+
+#ifdef CONFIG_KEXEC
+unsigned long kexec_alloc_mod_pages(unsigned int recid, unsigned int n);
+void kexec_free_mod_pages(unsigned int recid, unsigned long addr,
+                          unsigned int n);
+int kexec_find_mod_record(unsigned int start_idx, unsigned int type,
+                          unsigned int *size);
+int kexec_add_mod_record(unsigned int type, void *addr, unsigned int size);
+int kexec_upd_mod_record(unsigned int idx, unsigned int type,
+                         void *addr, unsigned int size);
+int kexec_read_mod_record(unsigned int idx, void *addr, unsigned int size);
 
 #define KEXEC_MAX_ACTIONS  16
 
@@ -128,5 +142,43 @@ void kexec_move_used_pages_undo(void);
 
 /* Check for kexec module and create kexec memory if needed. */
 void kexec_module(unsigned long start_pfn, unsigned long max_pfn);
+
+#else /* CONFIG_KEXEC */
+static inline unsigned long kexec_alloc_mod_pages(unsigned int recid,
+                                                  unsigned int n)
+{
+    return 0;
+}
+
+static inline void kexec_free_mod_pages(unsigned int recid, unsigned long addr,
+                                        unsigned int n)
+{
+}
+
+static inline int kexec_find_mod_record(unsigned int start_idx,
+                                        unsigned int type, unsigned int *size)
+{
+    return 0;
+}
+
+static inline int kexec_add_mod_record(unsigned int type, void *addr,
+                                       unsigned int size)
+{
+    return 0;
+}
+
+static inline int kexec_upd_mod_record(unsigned int idx, unsigned int type,
+                                       void *addr, unsigned int size)
+{
+    return 0;
+}
+
+static inline int kexec_read_mod_record(unsigned int idx, void *addr,
+                                        unsigned int size)
+{
+    return 0;
+}
+
+#endif
 
 #endif /* _KEXEC_H */
