@@ -8,6 +8,7 @@
 #include <mini-os/events.h>
 #include <mini-os/fcntl.h>
 #include <mini-os/gnttab.h>
+#include <mini-os/kexec.h>
 #include <mini-os/semaphore.h>
 #include <mini-os/wait.h>
 #include <mini-os/xenbus.h>
@@ -26,6 +27,7 @@ struct dev_9pfs {
     unsigned int dom;
     char *backend;
     char bepath[64];
+    bool kexecmem;
 
     char *tag;
     const char *mnt;
@@ -56,6 +58,13 @@ struct dev_9pfs {
     struct semaphore ring_in_sem;
 
     unsigned long long fid_mask;              /* Bit mask for free fids. */
+};
+
+struct kexec_9pfs_rec {
+    grant_ref_t ring_ref;
+    evtchn_port_t evtchn;
+    RING_IDX prod_pvt_out;
+    RING_IDX cons_pvt_in;
 };
 
 struct file_9pfs {
@@ -898,7 +907,7 @@ static bool path_canonical(const char *pathname)
     return true;
 }
 
-static int connect_9pfs(struct dev_9pfs *dev)
+static int connect_9pfs(struct dev_9pfs *dev, bool do_attach)
 {
     int ret;
 
@@ -906,7 +915,7 @@ static int connect_9pfs(struct dev_9pfs *dev)
     if ( ret )
         return ret;
 
-    return p9_attach(dev);
+    return do_attach ? p9_attach(dev) : 0;
 }
 
 static void intr_9pfs(evtchn_port_t port, struct pt_regs *regs, void *data)
@@ -1079,6 +1088,9 @@ static int open_9pfs(struct mount_point *mnt, const char *pathname, int flags,
     return -1;
 }
 
+static int kexec_recid = -1;
+static struct dev_9pfs *kexec_dev;
+
 static void free_9pfront(struct dev_9pfs *dev)
 {
     unsigned int i;
@@ -1087,13 +1099,22 @@ static void free_9pfront(struct dev_9pfs *dev)
     {
         for ( i = 0; i < (1 << dev->ring_order); i++ )
             gnttab_end_access(dev->intf->ref[i]);
-        free_pages(dev->data.in, dev->ring_order);
+        if ( dev->kexecmem )
+            kexec_free_mod_pages(kexec_recid, (unsigned long)dev->data.in,
+                                 1 << dev->ring_order);
+        else
+            free_pages(dev->data.in, dev->ring_order);
     }
     unbind_evtchn(dev->evtchn);
     gnttab_end_access(dev->ring_ref);
-    free_page(dev->intf);
+    if ( dev->kexecmem )
+        kexec_free_mod_pages(kexec_recid, (unsigned long)dev->intf, 1);
+    else
+        free_page(dev->intf);
     free(dev->backend);
     free(dev->tag);
+    if ( dev == kexec_dev )
+        kexec_dev = NULL;
     free(dev);
 }
 
@@ -1111,7 +1132,7 @@ static bool issue_err(struct dev_9pfs *dev, char *msg, char *reason)
     return false;
 }
 
-static bool read_config_xs(struct dev_9pfs *dev)
+static bool read_config_xs(struct dev_9pfs *dev, struct kexec_9pfs_rec *rec)
 {
     char *msg;
     char *reason = "";
@@ -1121,7 +1142,9 @@ static bool read_config_xs(struct dev_9pfs *dev)
     char *v;
     void *addr;
     unsigned int i;
+    unsigned int n_pages;
     int retry = 1;
+    int err;
 
     msg = xenbus_read_unsigned(XBT_NIL, dev->nodename, "backend-id", &dev->dom);
     if ( msg )
@@ -1177,7 +1200,9 @@ static bool read_config_xs(struct dev_9pfs *dev)
         return issue_err(dev, msg, reason);
     }
 
-    dev->intf = (void *)alloc_page();
+    dev->intf = (void *)(dev->kexecmem
+                         ? kexec_alloc_mod_pages(kexec_recid, 1)
+                         : alloc_page());
     if ( !dev->intf )
     {
         reason = "couldn't allocate shared interface page";
@@ -1191,14 +1216,17 @@ static bool read_config_xs(struct dev_9pfs *dev)
         return issue_err(dev, msg, reason);
     }
     dev->intf->ring_order = dev->ring_order;
-    dev->data.in = (void *)alloc_pages(dev->ring_order);
+    n_pages = 1 << dev->ring_order;
+    dev->data.in = (void *)(dev->kexecmem
+                            ? kexec_alloc_mod_pages(kexec_recid, n_pages)
+                            : alloc_pages(dev->ring_order));
     if ( !dev->data.in )
     {
         reason = "couldn't allocate ring pages";
         return issue_err(dev, msg, reason);
     }
     dev->data.out = dev->data.in + XEN_FLEX_RING_SIZE(dev->ring_order);
-    for ( i = 0; i < (1 << dev->ring_order); i++ )
+    for ( i = 0; i < n_pages; i++ )
     {
         addr = dev->data.in + i * PAGE_SIZE;
         dev->intf->ref[i] = gnttab_grant_access(dev->dom, virt_to_mfn(addr), 0);
@@ -1256,18 +1284,65 @@ static bool read_config_xs(struct dev_9pfs *dev)
     if ( msg )
         return issue_err(dev, msg, reason);
 
+    if ( dev->kexecmem )
+    {
+        rec->ring_ref = dev->ring_ref;
+        rec->evtchn = dev->evtchn;
+        err = kexec_upd_mod_record(kexec_recid, KEXECMOD_REC_9PFS, rec,
+                                   sizeof(*rec));
+        BUG_ON(err);
+    }
+
     return true;
 }
 
-void *init_9pfront(unsigned int id, const char *mnt)
+#ifdef CONFIG_KEXEC
+static int kexec_9pfront(bool undo)
+{
+    struct kexec_9pfs_rec rec;
+
+    if ( kexec_recid < 0 || !kexec_dev || undo )
+        return 0;
+
+    kexec_read_mod_record(kexec_recid, &rec, sizeof(rec));
+    rec.prod_pvt_out = kexec_dev->prod_pvt_out;
+    rec.cons_pvt_in = kexec_dev->cons_pvt_in;
+    kexec_upd_mod_record(kexec_recid, KEXECMOD_REC_9PFS, &rec, sizeof(rec));
+
+    return 0;
+}
+kexec_call(kexec_9pfront);
+#endif
+
+static void read_config_kexec(struct dev_9pfs *dev, struct kexec_9pfs_rec *rec)
+{
+    dev->ring_ref = rec->ring_ref;
+    dev->evtchn = rec->evtchn;
+    dev->prod_pvt_out = rec->prod_pvt_out;
+    dev->cons_pvt_in = rec->cons_pvt_in;
+
+    dev->intf = gnttab_get_addr(dev->ring_ref);
+    dev->ring_order = dev->intf->ring_order;
+    dev->data.in = gnttab_get_addr(dev->intf->ref[0]);
+    dev->data.out = dev->data.in + XEN_FLEX_RING_SIZE(dev->ring_order);
+
+    bind_evtchn(dev->evtchn, intr_9pfs, dev);
+}
+
+void *init_9pfront2(unsigned int id, const char *mnt, unsigned int flags)
 {
     struct dev_9pfs *dev;
     char *reason = "";
     unsigned int i;
+    struct kexec_9pfs_rec record = { };
+    unsigned int rec_size;
 
-    printk("9pfsfront add %u, for mount at %s\n", id, mnt);
+    printk("9pfsfront add %u, for mount at %s, flags %x\n", id, mnt, flags);
     dev = malloc(sizeof(*dev));
     memset(dev, 0, sizeof(*dev));
+    dev->kexecmem = flags & (INIT9P_FLAG_KEXEC | INIT9P_FLAG_REINIT);
+    if ( dev->kexecmem )
+        kexec_dev = dev;
     snprintf(dev->nodename, sizeof(dev->nodename), "device/9pfs/%u", id);
     dev->id = id;
     init_waitqueue_head(&dev->waitq);
@@ -1282,12 +1357,25 @@ void *init_9pfront(unsigned int id, const char *mnt)
     }
     dev->free_reqs = 0;
 
-    if ( !read_config_xs(dev) )
-        goto err_out;
+    if ( !(flags & INIT9P_FLAG_REINIT) )
+    {
+        if ( dev->kexecmem )
+            kexec_recid = kexec_add_mod_record(KEXECMOD_REC_9PFS, &record,
+                                               sizeof(record));
+        if ( !read_config_xs(dev, &record) )
+            goto err_out;
+    }
+    else
+    {
+        kexec_recid = kexec_find_mod_record(0, KEXECMOD_REC_9PFS, &rec_size);
+        BUG_ON(kexec_recid < 0 || rec_size != sizeof(record));
+        kexec_read_mod_record(kexec_recid, &record, rec_size);
+        read_config_kexec(dev, &record);
+    }
 
     unmask_evtchn(dev->evtchn);
 
-    if ( connect_9pfs(dev) )
+    if ( connect_9pfs(dev, !(flags & INIT9P_FLAG_REINIT)) )
     {
         reason = "9pfs connect failed";
         goto err;
@@ -1308,6 +1396,12 @@ void *init_9pfront(unsigned int id, const char *mnt)
  err_out:
     free_9pfront(dev);
     return NULL;
+}
+EXPORT_SYMBOL(init_9pfront2);
+
+void *init_9pfront(unsigned int id, const char *mnt)
+{
+    return init_9pfront2(id, mnt, 0);
 }
 EXPORT_SYMBOL(init_9pfront);
 

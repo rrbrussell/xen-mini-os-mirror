@@ -62,6 +62,7 @@ struct kexec_module_rec {
     uint16_t offset;        /* Offset to record from start of page.          */
     uint8_t type;           /* Type of record.                               */
 #define KEXECMOD_REC_NONE   0
+#define KEXECMOD_REC_9PFS   1
     uint8_t size;           /* Size of record.                               */
 };
 
