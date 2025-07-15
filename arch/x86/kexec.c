@@ -201,10 +201,75 @@ static unsigned long kexec_param_pa;
 static unsigned int kexec_param_size;
 static unsigned long kexec_param_mem;
 
+static struct kexec_module *kexec_check_module(void)
+{
+    unsigned long mod_size;
+    unsigned long mod;
+    struct kexec_module *module_ptr;
+
+    mod = get_module(&mod_size);
+    if ( !mod )
+        return NULL;
+    /* Size must be a multiple of PAGE_SIZE. */
+    if ( mod_size & ~PAGE_MASK )
+        return NULL;
+
+    /* Kexec module description is at start of the last page of the module. */
+    module_ptr = (void *)(mod + mod_size - (unsigned long)PAGE_SIZE);
+
+    /* Check eye catcher. */
+    if ( memcmp(module_ptr->eye_catcher, KEXECMOD_EYECATCHER,
+                sizeof(module_ptr->eye_catcher)) )
+        return NULL;
+    if ( module_ptr->n_pages != (mod_size >> PAGE_SHIFT) - 1 )
+        return NULL;
+
+    kexec_mod_start = mod;
+
+    return module_ptr;
+}
+
+static void get_mod_addr(unsigned long from, unsigned long to)
+{
+    unsigned long size = PFN_PHYS(CONFIG_KEXEC_MODULE_PAGES);
+
+    if ( to - from >= size && to - size > kexec_mod_start )
+        kexec_mod_start = to - size;
+}
+
+#define min(a, b) ((a) < (b) ? (a) : (b))
+void kexec_module(unsigned long start_pfn, unsigned long max_pfn)
+{
+    /* Reuse already existing kexec module. */
+    mod_ptr = kexec_check_module();
+    if ( !mod_ptr && CONFIG_KEXEC_MODULE_PAGES )
+    {
+        max_pfn = min(max_pfn, PHYS_PFN(0xffffffff));
+
+        iterate_memory_range(PFN_PHYS(start_pfn), PFN_PHYS(max_pfn),
+                             get_mod_addr);
+        BUG_ON(!kexec_mod_start);
+
+        mod_ptr = (void *)(kexec_mod_start +
+                           ((CONFIG_KEXEC_MODULE_PAGES - 1) << PAGE_SHIFT));
+        memset(mod_ptr, 0, PAGE_SIZE);
+        memcpy(mod_ptr->eye_catcher, KEXECMOD_EYECATCHER,
+               sizeof(mod_ptr->eye_catcher));
+        mod_ptr->n_pages = CONFIG_KEXEC_MODULE_PAGES - 1;
+        memset(mod_ptr->pg2rec, KEXECMOD_PG_FREE, mod_ptr->n_pages);
+        mod_ptr->recs_off = sizeof(struct kexec_module) +
+                            mod_ptr->n_pages + (mod_ptr->n_pages & 1);
+
+        set_reserved_range(kexec_mod_start, (unsigned long)mod_ptr + PAGE_SIZE);
+    }
+}
+
 void kexec_set_param_loc(const char *cmdline)
 {
     kexec_param_size = sizeof(struct hvm_start_info);
     kexec_param_size += e820_entries * sizeof(struct hvm_memmap_table_entry);
+    if ( mod_ptr )
+        kexec_param_size += sizeof(struct hvm_modlist_entry);
     kexec_param_size += strlen(cmdline) + 1;
 
     kexec_last_addr = (kexec_last_addr + 7) & ~7UL;
@@ -218,6 +283,7 @@ int kexec_get_entry(const char *cmdline)
     void *next;
     struct hvm_start_info *info;
     struct hvm_memmap_table_entry *mmap;
+    struct hvm_modlist_entry *mod;
     unsigned int order;
     unsigned int i;
 
@@ -251,6 +317,19 @@ int kexec_get_entry(const char *cmdline)
     }
     info->memmap_entries = mmap - (struct hvm_memmap_table_entry *)next;
     next = mmap;
+
+    if ( mod_ptr )
+    {
+        mod = next;
+        memset(mod, 0, sizeof(*mod));
+        info->nr_modules = 1;
+        info->modlist_paddr = kexec_param_pa +
+                              (unsigned long)next - kexec_param_mem;
+        mod->paddr = kexec_mod_start;
+        mod->size = PFN_PHYS(mod_ptr->n_pages + 1);
+        mod->cmdline_paddr = 0;
+        next = mod + 1;
+    }
 
     info->cmdline_paddr = kexec_param_pa + (unsigned long)next - kexec_param_mem;
     strcpy(next, cmdline);

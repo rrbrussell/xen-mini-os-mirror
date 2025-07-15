@@ -2,6 +2,72 @@
 #define _KEXEC_H
 #include <mini-os/elf.h>
 
+/*
+ * Kexec module used to hand over memory across kexec().
+ *
+ * This is an ABI which should be modified only in a compatible way.
+ * struct kexec_module is located at the start of the last page of the module.
+ *
+ * The module is usually placed towards the end of memory in order to not
+ * conflict with the load address of the new kernel.  In order to allow for a
+ * resize by the new kernel after kexec(), the admin data described by struct
+ * kexec_module is located at the start of the last page of the module.  This
+ * allows to add additional pages towards lower addresses.
+ *
+ * The kexec module (if configured) is being allocated at boot time in case
+ * no kexec module has been passed to the kernel.  If a kexec module has been
+ * passed to the kernel, it is kept and will be passed on by kexec().
+ *
+ * The module can contain two different kinds of information: records and
+ * pages.
+ *
+ * A component wanting to hand over information to the new kernel needs to
+ * allocate one or more records.  The layout of a record is defined by the
+ * component using it, the layout can be changed only in a compatible way.
+ *
+ * The kexec module can contain records of multiple components.  Each record
+ * type has a unique id which is being used to find the record in the new
+ * kernel instance.
+ *
+ * A record is meant to contain small amounts of information, as all records
+ * need to fit into the last page of the kexec module.  In case more data
+ * needs to be handed over, one or multiple pages can be allocated within the
+ * kexec module.  Module page allocations need to be done with the id of a
+ * previously allocated record, which will usually contain some information
+ * related to the allocated page(s).
+ *
+ * All references within the kexec module are coded as offsets relative to the
+ * start of the last module page.
+ *
+ * All admin data (struct kexec_module, record offset table and records) must
+ * fit into the last page of the module.
+ */
+struct kexec_module {
+    uint8_t eye_catcher[8];
+#define KEXECMOD_EYECATCHER "KexecMem"
+    uint16_t n_pages;       /* Number of allocatable pages in the module.    */
+    uint16_t n_records;     /* Size of record table (max. 255).              */
+#define KEXECMOD_REC_MAX    255
+    uint16_t recs_off;      /* Offset to record table from start of page.    */
+                            /* The record table is an array of               */
+                            /* struct kexec_module_rec.                      */
+    uint8_t pg2rec[];       /* Mapping of module pages to associated module  */
+                            /* record.  Allocated pages are indicated by     */
+                            /* their record number (starting from 0).  Free  */
+                            /* pages have value 255.                         */
+#define KEXECMOD_PG_FREE    255
+};
+
+struct kexec_module_rec {
+    uint16_t offset;        /* Offset to record from start of page.          */
+    uint8_t type;           /* Type of record.                               */
+#define KEXECMOD_REC_NONE   0
+    uint8_t size;           /* Size of record.                               */
+};
+
+extern unsigned long kexec_mod_start;
+extern struct kexec_module *mod_ptr;
+
 /* One element of kexec actions (last element must have action KEXEC_CALL): */
 struct kexec_action {
     enum {
@@ -59,5 +125,8 @@ void kexec_get_entry_undo(void);
 int kexec_move_used_pages(unsigned long boundary, unsigned long kernel,
                           unsigned long kernel_size);
 void kexec_move_used_pages_undo(void);
+
+/* Check for kexec module and create kexec memory if needed. */
+void kexec_module(unsigned long start_pfn, unsigned long max_pfn);
 
 #endif /* _KEXEC_H */
