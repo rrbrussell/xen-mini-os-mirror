@@ -640,13 +640,20 @@ void change_readonly(bool readonly)
 /*
  * return a valid PTE for a given virtual address. If PTE does not exist,
  * allocate page-table pages.
+ * Provide a small pool for allocating some page tables very early. Those are
+ * needed currently for mapping the shared info page, so 3 pages ought to be
+ * enough. Add one spare page anyway.
  */
+static char early_pt[4][PAGE_SIZE] __attribute__((aligned(PAGE_SIZE)));
+static unsigned int n_early_pt = ARRAY_SIZE(early_pt);
+
 static int need_pgt_func(unsigned long va, unsigned int lvl, bool is_leaf,
                          pgentry_t *pte, void *par)
 {
     pgentry_t **result = par;
     unsigned long pt_mfn;
     unsigned long pt_pfn;
+    unsigned long pt_addr;
     unsigned int idx;
 
     if ( !is_leaf )
@@ -665,7 +672,11 @@ static int need_pgt_func(unsigned long va, unsigned int lvl, bool is_leaf,
     }
 
     pt_mfn = virt_to_mfn(pte);
-    pt_pfn = virt_to_pfn(alloc_page());
+    if ( n_early_pt )
+        pt_addr = (unsigned long)early_pt[--n_early_pt];
+    else
+        pt_addr = alloc_page();
+    pt_pfn = virt_to_pfn(pt_addr);
     if ( !pt_pfn )
         return -1;
     idx = idx_from_va_lvl(va, lvl);
